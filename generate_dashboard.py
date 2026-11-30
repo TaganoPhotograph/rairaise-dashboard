@@ -22,6 +22,7 @@
   - 4行目の「級段位」見出しの列から右に 対象半荘数・着順基準・収支基準 の昇段基準テーブル（行5〜18）
     （旧: BY〜CB列 → 2026-11-06版: BZ〜CC列。見出しから自動検出する）
 - 「原本」シートは無視する。
+- 個人タブがあるのに一覧に名前が無いメンバーも自動で追加する（確認事項に表示）。
 
 計算ルール（★ユーザー指定）:
 - 累計成績 = 該当タブ内の【全ペア】の全対局データを合算した集計
@@ -175,6 +176,18 @@ def extract(xlsx_path):
     seen = set()
     warnings = []
     indirect_fallback_count = 0
+
+    # ---- 一覧への追加漏れ対策（2026-11-30） ----
+    # 個人タブはあるのに「一覧」A列に名前が無いメンバーも末尾に加える。
+    # 表示名・審査段位は下のフォールバックで個人タブ C4/C12 から補完される。
+    listed_keys = {str(r[0]).strip() for r in raw_rows if not pd.isna(r[0]) and str(r[0]).strip()}
+    unlisted = [s for s in wb.sheetnames if s not in ("一覧", "原本") and s.strip() not in listed_keys]
+    if unlisted:
+        warnings.append(
+            "[一覧に未登録] 個人タブはあるが一覧に名前が無いため自動で追加: " + "、".join(unlisted)
+        )
+        for s in unlisted:
+            raw_rows.append([s] + [float("nan")] * 8)
 
     for r in raw_rows:
         key, disp_name, hanamaru_no, rank, avg, lastavoid, top, games, pts = r
