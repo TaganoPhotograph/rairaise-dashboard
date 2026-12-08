@@ -357,6 +357,37 @@ def compute_changes(data, prev):
     return changes
 
 
+JST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def _date_of_generated(label):
+    """「2026年12月08日 23:22 更新」→ "2026-12-08"。読めなければ None。"""
+    import re
+    m = re.search(r'(\d{4})年(\d{2})月(\d{2})日', label or "")
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
+
+
+def update_last_played(data, prev, today=None):
+    """各メンバーの「前回対局日（近似）」を更新する（2026-12-09 追加）。
+    シートに対局日が無いため、「ダッシュボード更新で累計半荘数が増えた日」を対局日とみなす。
+    last_played = {"date": 増加を検知した更新日, "after": その前の更新日（この間に対局）,
+                   "before": True のときは date 以前から対局なし（記録開始前）}
+    """
+    today = today or datetime.datetime.now(JST).strftime("%Y-%m-%d")
+    P = {p["key"]: p for p in (prev or {}).get("players", [])}
+    prev_date = _date_of_generated((prev or {}).get("_generated_at"))
+    for p in data["players"]:
+        q = P.get(p["key"])
+        games = p["career"]["games"] or 0
+        lp = q.get("last_played") if q else None
+        if q is None:
+            # 新しく表示された人: 対局があれば今回の更新日（いつからいるか不明なので「以前」扱い）
+            lp = {"date": today, "before": True} if games > 0 and prev else lp
+        elif games > (q["career"]["games"] or 0):
+            lp = {"date": today, "after": prev_date} if prev_date and prev_date != today else {"date": today}
+        p["last_played"] = lp
+
+
 def _make_exam(rank, req, games):
     stats = compute_window_stats(games)
     played = stats["played"]
@@ -628,6 +659,15 @@ TEMPLATE = r"""<!DOCTYPE html>
   .formbadge.flat{background:#f1efe8; color:var(--ink-soft);}
   .attemptbadge{display:inline-block; font-size:.66rem; font-weight:700; padding:3px 9px; border-radius:12px; background:#f1efe8; color:var(--ink-soft); white-space:nowrap;}
   .formline{font-size:.72rem; color:var(--ink-soft); margin:-8px 0 14px; display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px;}
+  /* ---- 前回対局からの間隔（2026-12-09） ---- */
+  .gapbadge{display:inline-block; font-size:.66rem; font-weight:700; padding:3px 9px; border-radius:12px; white-space:nowrap;}
+  .gapbadge.fresh{background:#e9f5ec; color:var(--green-dragon);}
+  .gapbadge.mid{background:#f1efe8; color:var(--ink-soft);}
+  .gapbadge.warn{background:#fbf1e3; color:var(--amber);}
+  .gapbadge.long{background:#fbeceb; color:var(--red);}
+  .row .nm .gap{font-size:.62rem; font-weight:500; margin-left:6px; color:var(--ink-soft);}
+  .row .nm .gap.warn{color:var(--amber); font-weight:700;}
+  .row .nm .gap.long{color:var(--red); font-weight:700;}
   .row .nm .arrow{font-size:.72rem; margin-left:4px; font-weight:700;}
   .row .nm .arrow.up{color:var(--green-dragon);}
   .row .nm .arrow.down{color:var(--amber);}
@@ -1377,12 +1417,37 @@ function prevAttemptNote(p, ex){
   return `前回の${ex.rank}審査（${prev.games}半荘・平均着順${fmt(prev.avg_place,2)}）は基準に届かなかったため、新しい審査が始まっています。`;
 }
 
+// ---- 前回対局からの間隔（ダッシュボード更新で半荘数が増えた日で近似） ----
+function parseYmd(s){ const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s||''); return m ? new Date(+m[1], +m[2]-1, +m[3]) : null; }
+function mdLabel(d){ return `${d.getMonth()+1}/${d.getDate()}`; }
+function gapOf(p){
+  const lp = p.last_played; const d = lp && parseYmd(lp.date);
+  if(!d) return null;
+  const t = new Date(); const today = new Date(t.getFullYear(), t.getMonth(), t.getDate());
+  const days = Math.max(0, Math.round((today - d) / 86400000));
+  const level = days <= 14 ? 'fresh' : days <= 30 ? 'mid' : days <= 60 ? 'warn' : 'long';
+  const after = lp.after && parseYmd(lp.after);
+  // 更新の間隔が1週間を超える場合は「〜の間」と幅で示し、日数は「以上」にする
+  const wide = !!(after && (d - after) / 86400000 > 7);
+  const atLeast = !!lp.before || wide;
+  return {days, level, before: !!lp.before, atLeast, date: d, after,
+    dateText: lp.before ? `${mdLabel(d)}以前` : wide ? `${mdLabel(after)}〜${mdLabel(d)}` : `${mdLabel(d)}頃`,
+    shortText: atLeast ? `${days}日以上前` : (days===0 ? '今日' : `${days}日前`)};
+}
+function gapBadgeHtml(p){
+  const g = gapOf(p); if(!g) return '';
+  const range = g.after ? `${mdLabel(g.after)}〜${mdLabel(g.date)}の間に対局（更新日ベースの目安）` : '更新日ベースの目安';
+  const txt = g.atLeast ? `前回対局 ${g.dateText}（${g.days}日以上空き）` : (g.days===0 ? `前回対局 ${g.dateText}（今日）` : `前回対局 ${g.dateText}（${g.days}日空き）`);
+  return `<span class="gapbadge ${g.level}" title="${range}">${txt}</span>`;
+}
+
 function formLineHtml(p){
   const f = formOf(p);
   const att = (p.attempt||0) > 1 ? `<span class="attemptbadge">この段位 ${p.attempt}回目の審査</span>` : '';
-  if(!f && !att) return '';
+  const gap = gapBadgeHtml(p);
+  if(!f && !att && !gap) return '';
   const fh = f ? `<span class="formbadge ${f.dir}">${FORM_LABEL[f.dir]}</span><span>直近${FORM_N}半荘の平均着順 <b style="color:var(--ink)">${f.recent.toFixed(2)}</b>（通算 ${f.career.toFixed(2)}）</span>` : '';
-  return `<div class="formline">${att}${fh}</div>`;
+  return `<div class="formline">${gap}${att}${fh}</div>`;
 }
 
 function renderExamCard(){
@@ -1487,6 +1552,7 @@ const sortOptions = [
   {key:'avg_place', label:'平均着順順', dir:1},
   {key:'games', label:'半荘数順', dir:-1},
   {key:'remaining', label:'残り半荘順', dir:1},
+  {key:'gap', label:'対局間隔順', dir:-1},
 ];
 let sortKey = 'rank_value';
 let sortDir = -1;
@@ -1522,6 +1588,7 @@ function playerSortValue(p, key){
     if(!ex || ex.status==='unranked' || ex.status==='not_started' || !(ex.remaining_games>0)) return null;
     return ex.remaining_games;
   }
+  if(key==='gap'){ const g = gapOf(p); return g ? g.days + (g.before ? 0.5 : 0) : null; }
   return 0;
 }
 
@@ -1549,6 +1616,7 @@ function renderRows(){
     .filter(p=> statusFilter==='all' || (p.exam ? p.exam.status : 'unranked')===statusFilter);
   list.sort((a,b)=>{
     let av = playerSortValue(a, sortKey), bv = playerSortValue(b, sortKey);
+    if(sortKey==='gap' && (av===null) !== (bv===null)) return av===null ? 1 : -1;  // 日付不明は最後
     const nullVal = sortKey==='remaining' ? Infinity : -Infinity;
     if(av===null||av===undefined) av = nullVal * sortDir;
     if(bv===null||bv===undefined) bv = nullVal * sortDir;
@@ -1566,10 +1634,12 @@ function renderRows(){
       : '<b>—</b>';
     const f = formOf(p);
     const arrow = f && f.dir!=='flat' ? `<span class="arrow ${f.dir}" title="直近${FORM_N}半荘 平均着順 ${f.recent.toFixed(2)}（通算 ${f.career.toFixed(2)}）">${f.dir==='up'?'↑':'↓'}</span>` : '';
+    const g = gapOf(p);
+    const gap = g ? `<span class="gap ${g.level}" title="前回対局 ${g.dateText}（更新日ベースの目安）">${g.shortText}</span>` : '';
     return `
     <div class="row" data-key="${p.key}">
       <div class="rk">${i+1}</div>
-      <div class="nm">${p.name}${arrow}</div>
+      <div class="nm">${p.name}${arrow}${gap}</div>
       <div><span class="badge" style="background:${tier}">${p.rank}</span></div>
       <div class="num col-place"><b>${fmt(p.career.avg_place,2)}</b></div>
       <div class="num col-games"><b>${p.career.games||0}</b></div>
@@ -1629,6 +1699,10 @@ def main():
     data, warnings = extract(xlsx_path)
     prev = load_prev_data(prev_path or out_path)
     data["changes"] = compute_changes(data, prev)
+    update_last_played(data, prev)
+    missing_lp = [p["name"] for p in data["players"] if not p.get("last_played") and (p["career"]["games"] or 0) > 0]
+    if missing_lp:
+        warnings.append("[前回対局日なし] 前回データに対局日が無いため未表示: " + "、".join(missing_lp))
     html = build_html(data)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(html)
